@@ -85,7 +85,11 @@ class HealthScreenState extends State<HealthScreen> {
   late IOWebSocketChannel channel;
   List<FlSpot> ecg = [];
   int index = 0;
-  double temp = 0;
+  double? temp;
+  bool leadsOff = false;
+
+  // 3 seconds at the 250 samples/s sent by the ESP32.
+  static const int _maxSamples = 750;
 
   @override
   void initState() {
@@ -95,15 +99,23 @@ class HealthScreenState extends State<HealthScreen> {
       try {
         final decoded = jsonDecode(msg);
         if (decoded is! Map<String, dynamic>) return;
-        final ecgVal = (decoded["ecg"] ?? 0).toDouble();
-        final tempVal = (decoded["temp"] ?? 0).toDouble();
+        final samples = (decoded["ecg"] as List).cast<num>();
+        final tempVal = (decoded["temp"] as num?)?.toDouble();
+        final leadsOffVal = decoded["leadsOff"] == true;
         setState(() {
           temp = tempVal;
-          double scaled = ecgVal / 4095 * 100;
-          ecg.add(FlSpot(index.toDouble(), scaled));
-          index++;
-          if (ecg.length > 12) {
-            ecg.removeAt(0);
+          leadsOff = leadsOffVal;
+          if (leadsOff) {
+            // Do not show or save an old trace as if it were current.
+            ecg.clear();
+            return;
+          }
+          for (final sample in samples) {
+            ecg.add(FlSpot(index.toDouble(), sample / 4095 * 100));
+            index++;
+          }
+          if (ecg.length > _maxSamples) {
+            ecg.removeRange(0, ecg.length - _maxSamples);
           }
         });
       } catch (_) {}
@@ -119,12 +131,19 @@ class HealthScreenState extends State<HealthScreen> {
   Future<void> _saveScan() async {
     final auth = context.read<AuthProvider>();
     if (auth.currentUser == null) return;
+    final temperature = temp;
+    if (temperature == null || ecg.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('No valid sensor data to save')),
+      );
+      return;
+    }
     final samples = ecg.map((e) => e.y).toList();
     final session = ScanSession(
       id: 0,
       userId: auth.currentUser!.id,
       createdAt: DateTime.now(),
-      temperature: temp,
+      temperature: temperature,
       ecgSamples: samples,
     );
     final scanProvider = context.read<ScanProvider>();
@@ -149,19 +168,32 @@ class HealthScreenState extends State<HealthScreen> {
         children: [
           const SizedBox(height: 20),
           Text(
-            "Temperature: ${temp.toStringAsFixed(2)} °C",
+            "Temperature: ${temp?.toStringAsFixed(2) ?? '--'} °C",
             style: TextStyle(
               fontSize: 24,
               fontWeight: FontWeight.bold,
-              color: temp > 37 ? Colors.red : Colors.green,
+              color: temp == null
+                  ? Colors.grey
+                  : temp! > 37
+                  ? Colors.red
+                  : Colors.green,
             ),
           ),
+          if (leadsOff)
+            const Padding(
+              padding: EdgeInsets.only(top: 8),
+              child: Text(
+                "Electrodes not connected",
+                style: TextStyle(fontSize: 18, color: Colors.red),
+              ),
+            ),
           const SizedBox(height: 20),
           SizedBox(
             height: MediaQuery.of(context).size.height * 0.4,
             child: Padding(
               padding: const EdgeInsets.all(12.0),
               child: LineChart(
+                duration: Duration.zero,
                 LineChartData(
                   minX: ecg.isEmpty ? 0 : ecg.first.x,
                   maxX: ecg.isEmpty ? 200 : ecg.last.x,
